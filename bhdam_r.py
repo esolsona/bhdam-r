@@ -252,6 +252,8 @@ class Evidence:
     transfer_id: str
     trust_state: str
     events: list[dict] = field(default_factory=list)
+    receipt: dict = field(default_factory=dict)          # signed delivery receipt
+    receipt_signature_hex: str = ""                      # recipient signature
 
     def log(self, event: str, **kw):
         self.events.append({"t": round(time.time(), 3), "event": event, **kw})
@@ -382,9 +384,22 @@ class ReconstructionError(Exception):
 
 
 class Recipient:
-    def __init__(self, recipient_id: str, kem_key: X25519PrivateKey):
+    def __init__(self, recipient_id: str, kem_key: X25519PrivateKey,
+                 signing_key: "Ed25519PrivateKey | None" = None,
+                 seen_transfers: "set | None" = None):
         self.recipient_id = recipient_id
         self.kem_key = kem_key
+        # Recipient signing key: used to sign the R5 delivery receipt (Section 9).
+        # If none is provided, a per-instance key is generated so the receipt is
+        # always signed; production deployments pass a persistent recipient key.
+        self.signing_key = signing_key or Ed25519PrivateKey.generate()
+        # Persistent ledger of accepted transfer_ids for whole-transfer
+        # anti-replay (Section 10). Callers may pass a shared set to persist it
+        # across invocations / processes.
+        self.seen_transfers = seen_transfers if seen_transfers is not None else set()
+
+    def receipt_public_key(self):
+        return self.signing_key.public_key()
 
     def receive(
         self,
@@ -395,7 +410,13 @@ class Recipient:
         ev: Evidence,
         timings: Optional[dict] = None,
         workers: int = 1,
+        enforce_replay_check: bool = True,
     ) -> bytes:
+        # enforce_replay_check gates the whole-transfer anti-replay ledger. It is
+        # True in production so a replayed transfer is refused. Benchmarks that
+        # deliberately re-run the same transfer to obtain repeated measurements
+        # (recover, bench, realistic) pass False; correctness of the anti-replay
+        # control itself is covered by the test suite with the default True.
         _t = _Timer(timings)
         # 1. Verify sender signature over the manifest (Section 10.2)
         try:
@@ -403,6 +424,14 @@ class Recipient:
         except Exception as e:
             raise ReconstructionError(f"manifest signature invalid: {e}")
         ev.log("manifest_verified", sender=manifest.sender_id)
+
+        # Whole-transfer anti-replay (Section 10): a transfer_id accepted before
+        # is refused, so a replayed complete transfer cannot reach R5 twice.
+        if enforce_replay_check and manifest.transfer_id in self.seen_transfers:
+            ev.trust_state = "R3"
+            ev.log("rejected", reason="replayed_transfer")
+            raise ReconstructionError(
+                f"replayed transfer refused: {manifest.transfer_id}")
 
         expected = {s["sharenum"]: s for s in manifest.shards}
 
@@ -469,7 +498,72 @@ class Recipient:
                 raise ReconstructionError(f"file hash mismatch {entry['name']}")
             files[entry["name"]] = block
         ev.trust_state = "R5"; ev.log("evidence_ready", files=len(files))
+
+        # Record acceptance for whole-transfer anti-replay (only when enforcing).
+        if enforce_replay_check:
+            self.seen_transfers.add(manifest.transfer_id)
+
+        # Signed delivery receipt (Section 9): the recipient signs a canonical
+        # record binding the transfer id, the manifest hash, the recipient id,
+        # the final trust state and a hash over the ordered event log. This
+        # extends the signed chain beyond the sender's manifest to the delivery
+        # evidence itself, so tampering with post-receipt events is detectable.
+        events_bytes = json.dumps(ev.events, sort_keys=True,
+                                  separators=(",", ":")).encode()
+        receipt = {
+            "transfer_id": manifest.transfer_id,
+            "manifest_sha256": sha256(manifest.canonical_bytes()),
+            "recipient_id": self.recipient_id,
+            "trust_state": ev.trust_state,
+            "event_count": len(ev.events),
+            "events_sha256": hashlib.sha256(events_bytes).hexdigest(),
+            "issued_utc": round(time.time(), 3),
+        }
+        receipt_bytes = json.dumps(receipt, sort_keys=True,
+                                   separators=(",", ":")).encode()
+        receipt_sig = self.signing_key.sign(receipt_bytes)
+        ev.receipt = receipt
+        ev.receipt_signature_hex = receipt_sig.hex()
+        ev.log("receipt_signed", by=self.recipient_id)
         return plaintext
+
+    @staticmethod
+    def verify_receipt(receipt: dict, receipt_signature_hex: str,
+                       recipient_pub: Ed25519PublicKey,
+                       manifest: "Manifest | None" = None,
+                       events: "list | None" = None) -> bool:
+        """Verify a delivery receipt.
+
+        Always checks the recipient signature over the receipt. When the
+        manifest and/or the covered event list are supplied, ALSO recomputes the
+        bound hashes and checks they match those signed in the receipt, so that
+        tampering with the manifest or the events is detected and not only
+        tampering with the receipt itself. The covered events are those present
+        at signing time, i.e. every event up to but excluding the terminal
+        'receipt_signed' entry (see build in receive())."""
+        rb = json.dumps(receipt, sort_keys=True, separators=(",", ":")).encode()
+        try:
+            recipient_pub.verify(bytes.fromhex(receipt_signature_hex), rb)
+        except Exception:
+            return False
+        if manifest is not None:
+            if sha256(manifest.canonical_bytes()) != receipt.get("manifest_sha256"):
+                return False
+        if events is not None:
+            # The signed hash covers every event up to and excluding a single
+            # terminal 'receipt_signed' marker. Enforce that structure: exactly
+            # one 'receipt_signed', and it must be the last event.
+            rs_idx = [i for i, e in enumerate(events)
+                      if e.get("event") == "receipt_signed"]
+            if len(rs_idx) != 1 or rs_idx[0] != len(events) - 1:
+                return False
+            covered = events[:-1]
+            eb = json.dumps(covered, sort_keys=True, separators=(",", ":")).encode()
+            if hashlib.sha256(eb).hexdigest() != receipt.get("events_sha256"):
+                return False
+            if receipt.get("event_count") != len(covered):
+                return False
+        return True
 
     def _unwrap_dek(self, wrap: dict) -> bytes:
         eph_pub = X25519PublicKey.from_public_bytes(bytes.fromhex(wrap["ephemeral_pub"]))

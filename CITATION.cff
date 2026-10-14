@@ -5,7 +5,7 @@ title: "BHDAM-R: Secure Multi-Channel Erasure-Coded Health Data Transfer - Refer
 authors:
   - family-names: "Solsona i Sola"
     given-names: "Enric"
-version: "1.5.0"
+version: "1.7.0"
 date-released: "2026-09-22"
 license: MIT
 repository-code: "https://github.com/esolsona/bhdam-r"

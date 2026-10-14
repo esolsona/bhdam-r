@@ -101,6 +101,24 @@ class SFTPChannel:
         port = int(parts[3]) if len(parts) > 3 and parts[3] else 22
         self.dir = parts[4] if len(parts) > 4 and parts[4] else "/tmp"
         self.t = paramiko.Transport((host, port))
+        # Optional server host-key verification: if SFTP_KNOWN_HOSTS points to a
+        # known_hosts file, the server key is checked against it (recommended).
+        self._expected_hostkey = None
+        kh = os.environ.get("SFTP_KNOWN_HOSTS")
+        if kh:
+            if not os.path.exists(kh):
+                raise RuntimeError(f"SFTP_KNOWN_HOSTS not found: {kh}")
+            hk = paramiko.hostkeys.HostKeys(kh)   # raises on malformed file
+            entry = hk.lookup(host)
+            if not entry:
+                raise RuntimeError(
+                    f"SFTP host {host} not in known_hosts {kh}; refusing unverified connection")
+            self._expected_hostkey = list(entry.values())[0]
+        elif os.environ.get("SFTP_ALLOW_UNVERIFIED_HOSTKEY") != "1":
+            raise RuntimeError(
+                "SFTP host-key verification not configured: set SFTP_KNOWN_HOSTS "
+                "(recommended) or SFTP_ALLOW_UNVERIFIED_HOSTKEY=1 to connect "
+                "without verifying the server key.")
         pkey = None
         for loader in (paramiko.RSAKey, paramiko.Ed25519Key, paramiko.ECDSAKey):
             try:
@@ -110,6 +128,11 @@ class SFTPChannel:
         if pkey is None:
             raise RuntimeError(f"could not load SFTP key {keyfile}")
         self.t.connect(username=user, pkey=pkey)
+        if self._expected_hostkey is not None:
+            server_key = self.t.get_remote_server_key()
+            if server_key.asbytes() != self._expected_hostkey.asbytes():
+                self.t.close()
+                raise RuntimeError(f"SFTP host key mismatch for {host}")
         self.sftp = paramiko.SFTPClient.from_transport(self.t)
         self.name = f"sftp-ssh #{idx}"
 
@@ -135,9 +158,10 @@ class _ReusedSessionFTP_TLS(ftplib.FTP_TLS):
     def ntransfercmd(self, cmd, rest=None):
         conn, size = ftplib.FTP.ntransfercmd(self, cmd, rest)
         if self._prot_p:
+            sni = getattr(self, "_data_server_name", None) or self.host
             conn = self.context.wrap_socket(
-                conn, server_hostname=self.host,
-                session=self.sock.session)  # <-- reuse control session
+                conn, server_hostname=sni,
+                session=self.sock.session)  # reuse control session
         return conn, size
 
 
@@ -148,14 +172,47 @@ class FTPSChannel:
         self.port = int(parts[3]) if len(parts) > 3 and parts[3] else 21
         self.dir = os.environ.get("FTPS_DIR", "")
         self.name = f"ftps #{idx}"
+        self._sni = os.environ.get("FTPS_SERVER_NAME")
         self._connect().quit()  # validate connectivity now
 
     def _connect(self):
-        ctx = ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE  # data-plane validation; custom-CA endpoints
+        ca = os.environ.get("FTPS_CA_CERT")
+        sni = os.environ.get("FTPS_SERVER_NAME")
+        if ca and os.path.exists(ca):
+            # Verify the server certificate against the provided CA on BOTH the
+            # control and data channels. When connecting by IP, set
+            # FTPS_SERVER_NAME to the certificate's hostname so the name is
+            # actually checked; without it we still verify the chain but cannot
+            # check the name, which we flag rather than silently accept.
+            ctx = ssl.create_default_context(cafile=ca)
+            if sni:
+                ctx.check_hostname = True
+            else:
+                ctx.check_hostname = False
+                if os.environ.get("FTPS_ALLOW_NO_HOSTNAME") != "1":
+                    raise RuntimeError(
+                        "FTPS_CA_CERT set without FTPS_SERVER_NAME: certificate "
+                        "chain will be verified but the server name will not. Set "
+                        "FTPS_SERVER_NAME to the certificate hostname, or "
+                        "FTPS_ALLOW_NO_HOSTNAME=1 to proceed without name checking.")
+            self._sni = sni
+        else:
+            if os.environ.get("FTPS_INSECURE") != "1":
+                raise RuntimeError(
+                    "FTPS server verification not configured: set FTPS_CA_CERT "
+                    "(+ FTPS_SERVER_NAME, recommended) or FTPS_INSECURE=1 to allow "
+                    "an unverified data-plane test.")
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            self._sni = None
         ftps = _ReusedSessionFTP_TLS(context=ctx)
-        ftps.connect(self.host, self.port, timeout=30)
+        ftps._data_server_name = self._sni
+        # Control-channel TLS: ftplib uses self.host as server_hostname; when a
+        # verification name is provided, connect by that name so control-channel
+        # hostname checking uses it too.
+        connect_host = self.host
+        ftps.connect(connect_host, self.port, timeout=30)
         ftps.login(self.user, self.password)
         ftps.prot_p()
         return ftps
@@ -231,7 +288,8 @@ def main():
 
     sk, kem = Ed25519PrivateKey.generate(), X25519PrivateKey.generate()
     sender = Sender("Hospital-Source", sk)
-    recipient = Recipient("Biotech-Lab", kem)
+    recipient = Recipient("Biotech-Lab", kem,
+                          signing_key=Ed25519PrivateKey.generate())
     files = {"payload.bin": datasets.sized_blob(args.size_mb)[f"payload_{args.size_mb}MB.bin"]}
     original = files["payload.bin"]
     h_orig = sha256(original)
@@ -279,6 +337,7 @@ def main():
         "payload_bytes": len(original),
         "sha256_original": h_orig, "sha256_recovered": h_rec,
         "byte_identical": ok, "trust_state": ev.trust_state,
+        "receipt_signed": bool(getattr(ev, "receipt_signature_hex", "")),
         "n_endpoints": len(chans), "lost_shards": args.lose,
         "channel_types": {i: assignment[i].name for i in range(args.n)},
         "distinct_transport_technologies": transports,

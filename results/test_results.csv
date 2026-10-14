@@ -7,3 +7,9 @@ detect replayed shard from another transfer,True
 fail when recipient key does not match,True
 reject manifest under wrong sender key,True
 AONT/threshold: k-1 shards insufficient for package,True
+R5 delivery receipt is signed and present,True
+R5 receipt verifies against recipient key (with manifest+events),True
+R5 receipt rejected under wrong recipient key,True
+R5 receipt detects tampered event log,True
+R5 receipt rejects non-terminal receipt_signed,True
+whole-transfer replay refused,True

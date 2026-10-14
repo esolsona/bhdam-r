@@ -1,98 +1,146 @@
-#!/usr/bin/env python3
-"""
-Synthetic-but-representative health datasets for BHDAM-R benchmarking.
+"""BHDAM-R visual demonstration.
 
-These are NOT real patient data. They reproduce the size, shape and structure of
-common regulated health-data payloads so that timing and overhead figures are
-credible, without distributing protected data. Generation is deterministic
-(fixed seed) for reproducibility. Payload entropy does not affect the pipeline
-(no compression is applied), so structured phantoms and real scans yield
-equivalent cryptographic/coding cost at equal size.
-"""
-from __future__ import annotations
+Transfers a synthetic CT-like image (Shepp-Logan phantom) with a 4-of-6
+profile and AONT-RS enabled, loses two channels in transit, reconstructs the
+image byte-for-byte from the four surviving shards, verifies SHA-256 equality,
+shows that three shards are insufficient, and emits the signed R5 evidence
+package.  Output: demo_figure.png/.pdf + demo_evidence.json.
 
-import io
-import json
+Run:  python demo_image_transfer.py [outdir]
+"""
+import io, json, os, sys
 import numpy as np
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+from PIL import Image
 
-_SEED = 20260709
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+from bhdam_r import Sender, Recipient, Evidence, sha256
 
-
-def imaging_volume(slices: int = 40, dim: int = 512) -> bytes:
-    """A CT/MRI-like int16 volume (slices x dim x dim). 40x512x512 ~= 20 MB.
-
-    A simple analytic phantom (nested ellipsoids + gradient + mild noise) so the
-    bytes resemble a reconstructed scan rather than white noise.
-    """
-    rng = np.random.default_rng(_SEED)
-    yy, xx = np.mgrid[0:dim, 0:dim].astype(np.float32)
-    cx = cy = dim / 2.0
-    r = np.sqrt((xx - cx) ** 2 + (yy - cy) ** 2)
-    base = np.clip(1200 - (r / dim) * 2400, -1000, 1200)  # HU-like range
-    vol = np.empty((slices, dim, dim), dtype=np.int16)
-    for z in range(slices):
-        ell = 300 * np.sin(2 * np.pi * z / max(slices, 1)) * np.exp(-(r / (dim / 3)) ** 2)
-        noise = rng.normal(0, 15, size=(dim, dim))
-        vol[z] = np.clip(base + ell + noise, -1024, 3071).astype(np.int16)
-    return vol.tobytes()
+OUT = sys.argv[1] if len(sys.argv) > 1 else "demo_out"
+os.makedirs(OUT, exist_ok=True)
+K, N = 4, 6
+LOST = {1, 4}                       # channels that never arrive
+SURVIVING = [i for i in range(N) if i not in LOST]
 
 
-def omics_matrix(genes: int = 20000, samples: int = 60) -> bytes:
-    """Gene-expression count matrix as TSV. 20000 x 60 ~= 8-10 MB of text."""
-    rng = np.random.default_rng(_SEED + 1)
-    counts = rng.negative_binomial(5, 0.3, size=(genes, samples))
-    buf = io.StringIO()
-    buf.write("gene_id\t" + "\t".join(f"S{i:03d}" for i in range(samples)) + "\n")
-    # write in blocks for speed
-    for g in range(genes):
-        buf.write(f"ENSG{g:011d}\t" + "\t".join(map(str, counts[g].tolist())) + "\n")
-    return buf.getvalue().encode()
+def shepp_logan(size=512):
+    """Standard Shepp-Logan head phantom (synthetic CT slice)."""
+    E = [  # intensity, a, b, x0, y0, phi(deg)
+        (1.00, .69, .92, 0, 0, 0), (-.80, .6624, .8740, 0, -.0184, 0),
+        (-.20, .1100, .3100, .22, 0, -18), (-.20, .1600, .4100, -.22, 0, 18),
+        (.10, .2100, .2500, 0, .35, 0), (.10, .0460, .0460, 0, .1, 0),
+        (.10, .0460, .0460, 0, -.1, 0), (.10, .0460, .0230, -.08, -.605, 0),
+        (.10, .0230, .0230, 0, -.606, 0), (.10, .0230, .0460, .06, -.605, 0),
+    ]
+    y, x = np.mgrid[1:-1:size * 1j, -1:1:size * 1j]
+    img = np.zeros((size, size))
+    for A, a, b, x0, y0, phi in E:
+        t = np.deg2rad(phi)
+        xr = (x - x0) * np.cos(t) + (y - y0) * np.sin(t)
+        yr = -(x - x0) * np.sin(t) + (y - y0) * np.cos(t)
+        img[(xr / a) ** 2 + (yr / b) ** 2 <= 1] += A
+    img = np.clip(img, 0, 1)
+    rng = np.random.default_rng(20260709)          # realistic acquisition noise
+    img = np.clip(img + rng.normal(0, .02, img.shape), 0, 1)
+    return (img * 255).astype(np.uint8)
 
 
-def clinical_bundle(subjects: int = 500) -> bytes:
-    """A clinical records bundle as JSON (labs, vitals, visits)."""
-    rng = np.random.default_rng(_SEED + 2)
-    records = []
-    for s in range(subjects):
-        records.append({
-            "subject_id": f"SUBJ-{s:05d}",
-            "arm": ["A", "B", "placebo"][s % 3],
-            "vitals": {"hr": int(rng.integers(55, 95)),
-                       "sbp": int(rng.integers(100, 150)),
-                       "dbp": int(rng.integers(60, 95))},
-            "labs": {k: round(float(rng.normal(m, sd)), 2) for k, m, sd in
-                     [("alt", 25, 8), ("ast", 24, 7), ("crp", 3, 2),
-                      ("hgb", 14, 1.5), ("wbc", 7, 2)]},
-            "visits": [{"day": d, "dose_mg": int(rng.integers(0, 200))}
-                       for d in range(0, 84, 7)],
-        })
-    return json.dumps({"study": "SYNTH-001", "records": records}).encode()
+def png_bytes(arr):
+    buf = io.BytesIO(); Image.fromarray(arr, mode="L").save(buf, "PNG")
+    return buf.getvalue()
 
 
-def realistic_datasets() -> dict[str, dict[str, bytes]]:
-    """Return the three headline datasets, labelled by their actual size."""
-    raw = {
-        "imaging": ("scan_volume.raw", imaging_volume(slices=40, dim=512)),
-        "omics": ("expression_matrix.tsv", omics_matrix(genes=20000, samples=160)),
-        "clinical": ("clinical_bundle.json", clinical_bundle(subjects=3800)),
-    }
-    out = {}
-    for kind, (fname, data) in raw.items():
-        mb = len(data) / 1e6
-        out[f"{kind}_{mb:.0f}MB"] = {fname: data}
-    return out
+def shard_tile(shard, size=64):
+    """Render the first size*size bytes of a shard as a grayscale noise tile."""
+    need = size * size
+    raw = (shard * (need // len(shard) + 1))[:need]
+    return np.frombuffer(raw, dtype=np.uint8).reshape(size, size)
 
 
-def sized_blob(mb: int) -> dict[str, bytes]:
-    """A structured payload of ~mb megabytes for the size-scaling benchmark."""
-    rng = np.random.default_rng(_SEED + mb)
-    n = mb * 1024 * 1024
-    # low-entropy-ish structured bytes (repeated pattern + noise) at target size
-    arr = (np.arange(n, dtype=np.uint8) + rng.integers(0, 32, size=n, dtype=np.uint8))
-    return {f"payload_{mb}MB.bin": arr.tobytes()}
+def main():
+    # ---- the "dataset": one synthetic CT slice ----
+    ct = shepp_logan()
+    original = png_bytes(ct)
+    files = {"ct_slice.png": original}
+    h_orig = sha256(original)
+    print(f"original : ct_slice.png  {len(original):,} bytes  sha256={h_orig[:16]}…")
+
+    # ---- sender: seal + disperse over 6 channels ----
+    sk, kem = Ed25519PrivateKey.generate(), X25519PrivateKey.generate()
+    sender = Sender("Hospital-Source", sk)
+    recipient = Recipient("Biotech-Lab", kem)
+    manifest, descriptors, shards, sig, _ = sender.build_transfer(
+        files, recipient.recipient_id, kem.public_key(), K, N,
+        [f"ch{i}" for i in range(N)], use_aont=True)
+    print(f"dispersed: {N} shards of {len(shards[0]):,} bytes "
+          f"(k={K}, AONT-RS on) — channels ch1 and ch4 lost in transit")
+
+    # ---- recipient: reconstruct from the 4 surviving shards ----
+    ev = Evidence(transfer_id=manifest.transfer_id, trust_state="R3")
+    plaintext = recipient.receive(manifest, sig, sk.public_key(),
+                                  [(i, shards[i]) for i in SURVIVING], ev)
+    recovered = plaintext[8:]                     # strip 8-byte length prefix
+    h_rec = sha256(recovered)
+    assert recovered == original and ev.trust_state == "R5"
+    print(f"recovered: {len(recovered):,} bytes from {len(SURVIVING)}/{N} shards  "
+          f"sha256={h_rec[:16]}…  -> BYTE-IDENTICAL, trust state {ev.trust_state}")
+
+    # ---- negative proof: k-1 shards must fail ----
+    try:
+        recipient.receive(manifest, sig, sk.public_key(),
+                          [(i, shards[i]) for i in SURVIVING[:K - 1]],
+                          Evidence(transfer_id=manifest.transfer_id, trust_state="R3"))
+        raise SystemExit("ERROR: reconstruction with k-1 shards should fail")
+    except Exception as e:
+        print(f"negative : {K - 1} shards -> reconstruction FAILED as designed ({e})")
+
+    # ---- signed evidence package ----
+    evidence = {"manifest": json.loads(manifest.canonical_bytes()),
+                "signature_hex": sig.hex(), "evidence": ev.__dict__}
+    with open(f"{OUT}/demo_evidence.json", "w") as f:
+        json.dump(evidence, f, indent=2)
+    Image.fromarray(ct).save(f"{OUT}/ct_original.png")
+    with open(f"{OUT}/ct_recovered.png", "wb") as f:
+        f.write(recovered)
+
+    # ---- figure ----
+    fig = plt.figure(figsize=(13, 5.6))
+    gs = fig.add_gridspec(2, 5, width_ratios=[2.2, 1, 1, 1, 2.2],
+                          hspace=.35, wspace=.15)
+    axo = fig.add_subplot(gs[:, 0])
+    axo.imshow(ct, cmap="gray"); axo.set_title("1. Original dataset\n(synthetic CT slice, "
+                                               f"{len(original)//1024} kB)", fontsize=10)
+    axo.axis("off")
+    for j in range(N):
+        ax = fig.add_subplot(gs[j // 3, 1 + j % 3])
+        ax.imshow(shard_tile(shards[j]), cmap="gray")
+        ax.set_xticks([]); ax.set_yticks([])
+        if j in LOST:
+            ax.plot([0, 63], [0, 63], "r-", lw=3); ax.plot([0, 63], [63, 0], "r-", lw=3)
+            ax.set_title(f"ch{j} — LOST", fontsize=9, color="crimson")
+            for s in ax.spines.values(): s.set_edgecolor("crimson"); s.set_linewidth(2)
+        else:
+            ax.set_title(f"ch{j}", fontsize=9)
+    axr = fig.add_subplot(gs[:, 4])
+    axr.imshow(np.array(Image.open(io.BytesIO(recovered))), cmap="gray")
+    axr.set_title(f"3. Reconstructed from {len(SURVIVING)} of {N} shards\n"
+                  "SHA-256 identical — trust state R5", fontsize=10, color="darkgreen")
+    axr.axis("off")
+    fig.text(.5, .965, "BHDAM-R proof of transfer — 4-of-6 erasure-coded, AES-256-GCM + AONT-RS",
+             ha="center", fontsize=12, weight="bold")
+    fig.text(.435, .5, "2. Each channel carries one shard —\nindistinguishable from random noise",
+             ha="center", fontsize=9)
+    fig.text(.5, .045, f"sha256(original)  = {h_orig}\nsha256(recovered) = {h_rec}",
+             ha="center", fontsize=8, family="monospace")
+    fig.text(.5, .005, "with only 3 shards (k−1), reconstruction fails — verified",
+             ha="center", fontsize=9, style="italic")
+    fig.savefig(f"{OUT}/demo_figure.png", dpi=150, bbox_inches="tight")
+    fig.savefig(f"{OUT}/demo_figure.pdf", bbox_inches="tight")
+    print(f"wrote     {OUT}/demo_figure.png|pdf, demo_evidence.json, ct_original.png, ct_recovered.png")
 
 
 if __name__ == "__main__":
-    for label, files in realistic_datasets().items():
-        size = sum(len(v) for v in files.values())
-        print(f"{label:16s} {size/1e6:7.2f} MB  ({list(files)[0]})")
+    main()

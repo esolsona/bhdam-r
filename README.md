@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.12](https://img.shields.io/badge/python-3.12-blue.svg)](https://www.python.org/)
-[[![DOI](https://img.shields.io/badge/DOI-10.5281%2Fzenodo.21297069-blue.svg)]((https://zenodo.org/records/22900519))]
+[![DOI](https://img.shields.io/badge/DOI-10.5281%2Fzenodo.21280515-blue.svg)](https://doi.org/10.5281/zenodo.21280515)
 
 Reference implementation and reproducible experiment artefact for the paper
 **"BHDAM-R: A Secure Multi-Channel Erasure-Coded Model for Transferring Health
@@ -42,7 +42,7 @@ docker run --rm bhdam-r test
 
 # full experiment suite, writing results to ./results on the host
 docker run --rm -v "$(pwd)/results:/app/results" bhdam-r all \
-       --sizes 1 5 25 100 --reps 20 --warmup 3 --trials 800
+       --sizes 1 10 100 --reps 20 --warmup 3 --trials 800
 ```
 
 On Windows PowerShell use `-v "${PWD}\results:/app/results"`.
@@ -64,7 +64,7 @@ dispersed-storage baseline reported in the paper (Section 18):
 
 ```bash
 python compare.py all-compare --out results \
-       --sizes 1 10 100 500 1024 2048 4096 --reps 10 --warmup 2 --trials 5000
+       --sizes 1 10 100 --reps 10 --warmup 2 --trials 5000
 ```
 
 It writes `compare_*.csv` and the comparison figures. Throughput is reported
@@ -96,7 +96,7 @@ python demo_image_transfer.py demo_out
 
 ## Experiments
 
-- **test** — the eight adversarial checks of the paper (Section 14):
+- **test** — the fourteen functional and fault-injection checks of the paper (Section 14):
   reconstruction with exactly k and with all n shards; failure below k;
   detection of tampered, replayed, duplicate and unknown shards; rejection of a
   wrong recipient key and of a forged sender signature; and the AONT threshold
@@ -117,7 +117,7 @@ python demo_image_transfer.py demo_out
   two-lost-channels scenario; also emits the example R5 evidence package.
 
 Reference results in `results/` were produced with
-`all --sizes 1 5 25 100 --reps 20 --warmup 3 --trials 800` on the environment
+`all --sizes 1 10 100 --reps 20 --warmup 3 --trials 800` on the environment
 recorded in `results/environment.json`. Absolute timings are
 hardware-dependent; re-running regenerates every table and figure.
 
@@ -165,7 +165,7 @@ Since v1.4 the AEAD layer seals the package in independent 1 GiB segments (each 
 ## Citing
 
 See `CITATION.cff` (GitHub renders a "Cite this repository" button).
-Archived on Zenodo: [https://doi.org/10.5281/zenodo.21297069](https://zenodo.org/records/22900519)
+Archived on Zenodo: https://doi.org/10.5281/zenodo.21280515
 
 ## License
 
