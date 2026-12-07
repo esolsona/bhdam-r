@@ -4,6 +4,10 @@ zfec==1.6.0.0
 numpy==2.4.4
 matplotlib==3.10.8
 
+# The pins above reproduce the paper and run the classic-v1 suite only. The
+# post-quantum suites (hybrid-v1, pq-v1) need cryptography>=48: install
+# requirements-pq.txt instead.
+
 # Optional: only needed for experiment_b_channels.py (real multi-channel transport)
 # boto3               # Amazon S3
 # azure-storage-blob  # Azure Blob Storage

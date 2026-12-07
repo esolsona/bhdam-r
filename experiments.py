@@ -10,7 +10,14 @@ Subcommands (see `python experiments.py --help`):
   recover    Monte-Carlo recovery vs single-channel baseline, validated against
              the exact binomial model, over channel-failure probabilities.
   realistic  End-to-end run on representative imaging/omics/clinical datasets.
+  suites     Cost of each cipher suite (classic / hybrid / pq): hashing, key
+             wrap and signature timings, manifest and signature sizes.
   all        Run everything, write figures + environment.json + summary.
+
+The global flag --suite {classic,hybrid,pq} (default classic, as in the paper)
+selects the cipher suite used by test, bench, recover, scaling and realistic.
+hybrid and pq use SHA-384, ML-KEM-1024 and ML-DSA-87, need cryptography>=48
+and always run with AONT on.
 
 Outputs (default ./out): CSV tables, PNG+PDF figures, environment.json.
 """
@@ -32,9 +39,6 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
-
 import bhdam_r
 from bhdam_r import Sender, Recipient, Evidence, ReconstructionError, erasure_decode
 import datasets
@@ -42,11 +46,34 @@ import datasets
 PROFILES = [(4, 5), (4, 6), (6, 9), (7, 10)]
 OUTDIR = "out"
 
+# Cipher suite for this run (--suite). classic-v1 reproduces the paper.
+SUITE_FLAGS = {"classic": bhdam_r.SUITE_CLASSIC, "hybrid": bhdam_r.SUITE_HYBRID,
+               "pq": bhdam_r.SUITE_PQ}
+SUITE = bhdam_r.SUITE_CLASSIC
+PRIMITIVES = {
+    bhdam_r.SUITE_CLASSIC: {
+        "hash": "SHA-256 (FIPS 180-4)",
+        "signature": "Ed25519 (RFC 8032)",
+        "kem": "X25519 + HKDF-SHA256 (RFC 7748/5869)"},
+    bhdam_r.SUITE_HYBRID: {
+        "hash": "SHA-384 (FIPS 180-4)",
+        "signature": "ECDSA P-384/SHA-384 (FIPS 186-5) + ML-DSA-87 (FIPS 204), "
+                     "both required",
+        "kem": "HPKE (RFC 9180; KEM per draft-ietf-hpke-pq): ECDH P-384 + "
+               "ML-KEM-1024 (FIPS 203), HKDF-SHA384"},
+    bhdam_r.SUITE_PQ: {
+        "hash": "SHA-384 (FIPS 180-4)",
+        "signature": "ML-DSA-87 (FIPS 204)",
+        "kem": "HPKE (RFC 9180; KEM per draft-ietf-hpke-pq): ML-KEM-1024 "
+               "(FIPS 203), HKDF-SHA384"},
+}
+
 
 # --------------------------------------------------------------------------- #
-def parties():
-    sk = Ed25519PrivateKey.generate()
-    kem = X25519PrivateKey.generate()
+def parties(suite=None):
+    suite = suite or SUITE
+    sk = bhdam_r.generate_signing_key(suite)     # classic: Ed25519
+    kem = bhdam_r.generate_kem_key(suite)        # classic: X25519
     return (Sender("Hospital-Source", sk), sk.public_key(),
             Recipient("Partner-Lab", kem), kem.public_key())
 
@@ -67,6 +94,7 @@ def environment() -> dict:
     import zfec
     return {
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "bhdam_r": bhdam_r.__version__,
         "python": sys.version.split()[0],
         "platform": platform.platform(),
         "processor": platform.processor() or platform.machine(),
@@ -77,10 +105,12 @@ def environment() -> dict:
             "numpy": np.__version__,
             "matplotlib": matplotlib.__version__,
         },
+        "suite": SUITE,
         "primitives": {
             "aead": "AES-256-GCM (SP 800-38D)",
-            "signature": "Ed25519 (RFC 8032)",
-            "kem": "X25519 + HKDF-SHA256 (RFC 7748/5869)",
+            "hash": PRIMITIVES[SUITE]["hash"],
+            "signature": PRIMITIVES[SUITE]["signature"],
+            "kem": PRIMITIVES[SUITE]["kem"],
             "erasure": "Reed-Solomon via zfec",
             "aont": "AONT-RS (Rivest 1997; Resch & Plank FAST 2011)",
         },
@@ -142,15 +172,18 @@ def cmd_test(args) -> bool:
               any(e.get("reason") in ("hash_mismatch_tamper",
                                       "replay_wrong_transfer") for e in ev.events))
 
-    wrong = Recipient("attacker", X25519PrivateKey.generate())
+    # Same recipient id, different key: the refusal must come from the key wrap
+    # (a different id would already be refused by the addressee check).
+    wrong = Recipient(r.recipient_id, bhdam_r.generate_kem_key(SUITE))
     m, d, sh, sig, ev = fresh()
     try:
         wrong.receive(m, sig, spub, [(i, sh[i]) for i in (0, 1, 2, 3)], ev)
         check("fail when recipient key does not match", False)
-    except ReconstructionError:
-        check("fail when recipient key does not match", True)
+    except ReconstructionError as e:
+        check("fail when recipient key does not match",
+              "DEK unwrap failed" in str(e))
 
-    other = Ed25519PrivateKey.generate().public_key()
+    other = bhdam_r.generate_signing_key(SUITE).public_key()
     m, d, sh, sig, ev = fresh()
     try:
         r.receive(m, sig, other, [(i, sh[i]) for i in (0, 1, 2, 3)], ev)
@@ -177,7 +210,7 @@ def cmd_test(args) -> bool:
                             manifest=m, events=ev2.events))
     check("R5 receipt rejected under wrong recipient key",
           not _R.verify_receipt(ev2.receipt, ev2.receipt_signature_hex,
-                                Ed25519PrivateKey.generate().public_key()))
+                                bhdam_r.generate_signing_key(SUITE).public_key()))
     # tampering with an event must break verification via the signed events hash
     _tampered = list(ev2.events) + [{"t": 0.0, "event": "forged_event"}]
     check("R5 receipt detects tampered event log",
@@ -234,6 +267,10 @@ def _select_profiles(args):
 
 def _select_aont(args):
     mode = getattr(args, "aont", "both")
+    if bhdam_r.requires_aont(SUITE):
+        if mode != "on":
+            print(f"  note: {SUITE} requires AONT; running AONT on only")
+        return (True,)
     return {"both": (False, True), "on": (True,), "off": (False,)}[mode]
 
 
@@ -419,10 +456,15 @@ def cmd_realistic(args):
                                                     k, n, ch, use_aont=True)
             evx = _fresh_ev(me.transfer_id)
             r.receive(me, sige, spub, [(i, she[i]) for i in (0, 1, 2, 5)], evx)
-            sender_pub_hex = spub.public_bytes(
-                _ser.Encoding.Raw, _ser.PublicFormat.Raw).hex()
-            recipient_pub_hex = r.receipt_public_key().public_bytes(
-                _ser.Encoding.Raw, _ser.PublicFormat.Raw).hex()
+            if SUITE == bhdam_r.SUITE_CLASSIC:
+                sender_pub_hex = spub.public_bytes(
+                    _ser.Encoding.Raw, _ser.PublicFormat.Raw).hex()
+                recipient_pub_hex = r.receipt_public_key().public_bytes(
+                    _ser.Encoding.Raw, _ser.PublicFormat.Raw).hex()
+            else:   # self-describing form, loadable with load_public_key()
+                sender_pub_hex = bhdam_r.export_public_key(spub)
+                recipient_pub_hex = bhdam_r.export_public_key(
+                    r.receipt_public_key())
             with open(os.path.join(args.out, "evidence_package.json"), "w") as f:
                 json.dump({"manifest": json.loads(me.canonical_bytes()),
                            "signature_hex": sige.hex(),
@@ -431,6 +473,102 @@ def cmd_realistic(args):
                            "evidence": evx.__dict__}, f, indent=2, default=str)
             print("    wrote " + os.path.join(args.out, "evidence_package.json"))
     _write_csv(os.path.join(args.out, "realistic.csv"), rows)
+    return rows
+
+
+# --------------------------------------------------------------------------- #
+# suites  -- what each cipher suite costs (asymmetric steps + artefact sizes)
+# --------------------------------------------------------------------------- #
+STAGES_ASYM_SEND = ["wrap_ms", "sign_ms"]
+STAGES_ASYM_RECV = ["verify_ms", "unwrap_ms", "receipt_sign_ms"]
+# Stages whose cost depends on the suite hash (SHA-256 vs SHA-384).
+STAGES_HASH_SEND = ["package_ms", "aont_ms", "shard_hash_ms"]
+STAGES_HASH_RECV = ["shard_validate_hash_ms", "aont_decode_ms"]
+
+
+def cmd_suites(args):
+    """Same transfer under every available suite, 4-of-6 with AONT on.
+
+    Two costs differ between suites. The asymmetric steps (key wrap,
+    signatures) happen once per transfer, so they are constant in the payload
+    size; `asym_pct_of_send` puts them next to the whole send path. The hash
+    (SHA-256 in classic-v1, SHA-384 otherwise) is paid per byte, in the
+    packaging, AONT and per-shard hashing stages; which of the two is faster
+    depends on the CPU (SHA extensions), so measure on the target machine.
+    """
+    k, n = 4, 6
+    ch = _channels(n)
+    sizes = args.sizes or ([args.size] if args.size else [10, 100])
+    rows = []
+    print(f"suites: {k}-of-{n}, AONT-RS on, {args.reps} reps "
+          f"(+{args.warmup} warmup), payload sizes {sizes} MB")
+    for suite in bhdam_r.SUITES:
+        if suite not in bhdam_r.available_suites():
+            print(f"  {suite:>20}  skipped (needs cryptography>=48)")
+    for size in sizes:
+        payload = datasets.sized_blob(size)
+        print(f"  {size} MB")
+        for suite in bhdam_r.available_suites():
+            s, spub, r, rpub = parties(suite)
+            send_stages = STAGES_HASH_SEND + STAGES_ASYM_SEND
+            recv_stages = STAGES_HASH_RECV + STAGES_ASYM_RECV
+            acc = {st: [] for st in send_stages + recv_stages}
+            sends, recvs = [], []
+            for i in range(args.warmup + args.reps):
+                ts, tr = {}, {}
+                t0 = time.perf_counter()
+                m, d, sh, sig, ev = s.build_transfer(payload, r.recipient_id, rpub,
+                                                     k, n, ch, use_aont=True, timings=ts)
+                t_send = (time.perf_counter() - t0) * 1000
+                evr = _fresh_ev(m.transfer_id)
+                t1 = time.perf_counter()
+                r.receive(m, sig, spub, [(j, sh[j]) for j in range(k)], evr,
+                          timings=tr, enforce_replay_check=False)
+                t_recv = (time.perf_counter() - t1) * 1000
+                if i < args.warmup:
+                    continue
+                sends.append(t_send); recvs.append(t_recv)
+                for st in send_stages:
+                    acc[st].append(ts.get(st, 0.0))
+                for st in recv_stages:
+                    acc[st].append(tr.get(st, 0.0))
+            row = {"suite": suite, "hash": PRIMITIVES[suite]["hash"].split()[0],
+                   "size_mb": size, "profile": f"{k}-of-{n}"}
+            for st in send_stages + recv_stages:
+                row[st + "_mean"], row[st + "_std"] = _agg(acc[st])
+            sm, ss = _agg(sends); rm, rs = _agg(recvs)
+            asym_send = sum(statistics.mean(acc[st]) for st in STAGES_ASYM_SEND)
+            row.update({
+                "send_total_ms_mean": sm, "send_total_ms_std": ss,
+                "recv_total_ms_mean": rm, "recv_total_ms_std": rs,
+                "asym_pct_of_send": round(100 * asym_send / sm, 4),
+                "manifest_bytes": len(m.canonical_bytes()),
+                "dek_wrap_bytes": sum(len(v) // 2 for v in m.dek_wrap.values()),
+                "manifest_signature_bytes": len(sig),
+                "receipt_signature_bytes": len(evr.receipt_signature_hex) // 2,
+            })
+            rows.append(row)
+            print(f"  {suite:>20}  send {sm:8.1f} ms  recv {rm:8.1f} ms | "
+                  f"shard-hash {row['shard_hash_ms_mean']:.1f} ms | wrap "
+                  f"{row['wrap_ms_mean']:.2f} sign {row['sign_ms_mean']:.2f} "
+                  f"verify {row['verify_ms_mean']:.2f} unwrap "
+                  f"{row['unwrap_ms_mean']:.2f} ms "
+                  f"({row['asym_pct_of_send']:.2f}% of send) | manifest "
+                  f"{row['manifest_bytes']} B, signature {len(sig)} B")
+    _write_csv(os.path.join(args.out, "suites.csv"), rows)
+    # Its own environment file (never environment.json, so that running this in
+    # the directory of another result set does not overwrite its provenance).
+    env = environment()
+    common = {name: env["primitives"][name] for name in ("aead", "erasure", "aont")}
+    del env["suite"], env["primitives"]
+    env.update({"profile": f"{k}-of-{n}, AONT-RS on", "payload_mb": sizes,
+                "reps": args.reps, "warmup": args.warmup,
+                "common_primitives": common,
+                "suites": {st: PRIMITIVES[st] for st in bhdam_r.available_suites()}})
+    path = os.path.join(args.out, "suites_environment.json")
+    with open(path, "w") as f:
+        json.dump(env, f, indent=2)
+    print(f"    wrote {path}")
     return rows
 
 
@@ -602,6 +740,10 @@ def cmd_all(args):
 def main():
     ap = argparse.ArgumentParser(description="BHDAM-R experiment harness")
     ap.add_argument("--out", default=OUTDIR, help="output directory")
+    ap.add_argument("--suite", choices=sorted(SUITE_FLAGS), default="classic",
+                    help="cipher suite (default classic, as in the paper; "
+                         "hybrid and pq use SHA-384, ML-KEM-1024 and "
+                         "ML-DSA-87 and need cryptography>=48)")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("test")
@@ -628,6 +770,13 @@ def main():
     rl = sub.add_parser("realistic")
     rl.add_argument("--reps", type=int, default=5)
     rl.add_argument("--warmup", type=int, default=1)
+    su = sub.add_parser("suites")
+    su.add_argument("--sizes", type=int, nargs="+", default=None,
+                    help="payload sizes in MB (default: 10 100)")
+    su.add_argument("--size", type=int, default=None,
+                    help="single payload size in MB (same as --sizes N)")
+    su.add_argument("--reps", type=int, default=20)
+    su.add_argument("--warmup", type=int, default=3)
     a = sub.add_parser("all")
     a.add_argument("--sizes", type=int, nargs="+", default=[1, 5, 25, 100])
     a.add_argument("--reps", type=int, default=7)
@@ -635,6 +784,13 @@ def main():
     a.add_argument("--trials", type=int, default=200)
 
     args = ap.parse_args()
+    global SUITE
+    SUITE = SUITE_FLAGS[args.suite]
+    if SUITE not in bhdam_r.available_suites():
+        import cryptography
+        raise SystemExit(f"--suite {args.suite} needs cryptography>=48 "
+                         f"(installed {cryptography.__version__}); "
+                         "see requirements-pq.txt")
     os.makedirs(args.out, exist_ok=True)
     # defaults for cross-command attrs
     for attr, val in (("reps", 5), ("warmup", 1), ("trials", 200),
@@ -654,6 +810,8 @@ def main():
         cmd_scaling(args)
     elif args.cmd == "realistic":
         cmd_realistic(args)
+    elif args.cmd == "suites":
+        cmd_suites(args)
     elif args.cmd == "all":
         sys.exit(0 if cmd_all(args) else 1)
 

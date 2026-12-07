@@ -6,7 +6,10 @@ image byte-for-byte from the four surviving shards, verifies SHA-256 equality,
 shows that three shards are insufficient, and emits the signed R5 evidence
 package.  Output: demo_figure.png/.pdf + demo_evidence.json.
 
-Run:  python demo_image_transfer.py [outdir]
+Run:  python demo_image_transfer.py [outdir] [--suite classic|hybrid|pq]
+
+The default suite is classic, which reproduces the figure of the paper; hybrid
+and pq run the same demonstration under a post-quantum cipher suite.
 """
 import io, json, os, sys
 import numpy as np
@@ -15,11 +18,17 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from PIL import Image
 
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
-from bhdam_r import Sender, Recipient, Evidence, sha256
+import bhdam_r
+from bhdam_r import Sender, Recipient, Evidence, ReconstructionError, sha256
 
-OUT = sys.argv[1] if len(sys.argv) > 1 else "demo_out"
+ARGS = sys.argv[1:]
+SUITE = bhdam_r.SUITE_CLASSIC
+if "--suite" in ARGS:
+    _i = ARGS.index("--suite")
+    SUITE = {"classic": bhdam_r.SUITE_CLASSIC, "hybrid": bhdam_r.SUITE_HYBRID,
+             "pq": bhdam_r.SUITE_PQ}[ARGS[_i + 1]]
+    del ARGS[_i:_i + 2]
+OUT = ARGS[0] if ARGS else "demo_out"
 os.makedirs(OUT, exist_ok=True)
 K, N = 4, 6
 LOST = {1, 4}                       # channels that never arrive
@@ -69,7 +78,7 @@ def main():
     print(f"original : ct_slice.png  {len(original):,} bytes  sha256={h_orig[:16]}…")
 
     # ---- sender: seal + disperse over 6 channels ----
-    sk, kem = Ed25519PrivateKey.generate(), X25519PrivateKey.generate()
+    sk, kem = bhdam_r.generate_signing_key(SUITE), bhdam_r.generate_kem_key(SUITE)
     sender = Sender("Hospital-Source", sk)
     recipient = Recipient("Biotech-Lab", kem)
     manifest, descriptors, shards, sig, _ = sender.build_transfer(
@@ -89,12 +98,19 @@ def main():
           f"sha256={h_rec[:16]}…  -> BYTE-IDENTICAL, trust state {ev.trust_state}")
 
     # ---- negative proof: k-1 shards must fail ----
+    # A fresh Recipient (same key, empty anti-replay ledger): the transfer above
+    # was already accepted, so reusing `recipient` would be refused as a replay
+    # before the threshold is ever checked. The failure must come from the
+    # threshold, so anything else aborts the demo.
     try:
-        recipient.receive(manifest, sig, sk.public_key(),
-                          [(i, shards[i]) for i in SURVIVING[:K - 1]],
-                          Evidence(transfer_id=manifest.transfer_id, trust_state="R3"))
+        Recipient("Biotech-Lab", kem).receive(
+            manifest, sig, sk.public_key(),
+            [(i, shards[i]) for i in SURVIVING[:K - 1]],
+            Evidence(transfer_id=manifest.transfer_id, trust_state="R3"))
         raise SystemExit("ERROR: reconstruction with k-1 shards should fail")
-    except Exception as e:
+    except ReconstructionError as e:
+        if "insufficient shards" not in str(e):
+            raise SystemExit(f"ERROR: k-1 shards failed for the wrong reason: {e}")
         print(f"negative : {K - 1} shards -> reconstruction FAILED as designed ({e})")
 
     # ---- signed evidence package ----
@@ -129,7 +145,8 @@ def main():
     axr.set_title(f"3. Reconstructed from {len(SURVIVING)} of {N} shards\n"
                   "SHA-256 identical — trust state R5", fontsize=10, color="darkgreen")
     axr.axis("off")
-    fig.text(.5, .965, "BHDAM-R proof of transfer — 4-of-6 erasure-coded, AES-256-GCM + AONT-RS",
+    fig.text(.5, .965, "BHDAM-R proof of transfer — 4-of-6 erasure-coded, AES-256-GCM + AONT-RS"
+             + ("" if SUITE == bhdam_r.SUITE_CLASSIC else f" — {SUITE}"),
              ha="center", fontsize=12, weight="bold")
     fig.text(.435, .5, "2. Each channel carries one shard —\nindistinguishable from random noise",
              ha="center", fontsize=9)

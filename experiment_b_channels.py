@@ -30,12 +30,14 @@ transport labels, never bucket names, hosts or account IDs).
 
 Run:
   python experiment_b_channels.py --k 10 --n 15 --lose 2 7 9 12 14 --size-mb 21 --out results_b
+
+Add --suite hybrid (or pq) to run the same validation under a post-quantum
+cipher suite (needs requirements-pq.txt); the default is classic, as in the paper.
 """
 from __future__ import annotations
 
 import argparse
 import ftplib
-import hashlib
 import io
 import json
 import os
@@ -43,9 +45,7 @@ import shutil
 import ssl
 import time
 
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
-
+import bhdam_r
 from bhdam_r import Sender, Recipient, Evidence, sha256
 import datasets
 
@@ -266,12 +266,19 @@ def main():
     ap.add_argument("--size-mb", type=int, default=21)
     ap.add_argument("--aont", action="store_true", default=True)
     ap.add_argument("--out", default="results_b")
+    ap.add_argument("--suite", choices=["classic", "hybrid", "pq"],
+                    default="classic",
+                    help="cipher suite (default classic, as in the paper)")
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
+    suite = {"classic": bhdam_r.SUITE_CLASSIC, "hybrid": bhdam_r.SUITE_HYBRID,
+             "pq": bhdam_r.SUITE_PQ}[args.suite]
 
     print("BHDAM-R multi-channel deployment validation")
     print(f"  profile {args.k}-of-{args.n}, AONT-RS={'on' if args.aont else 'off'}, "
           f"losing shards {args.lose}")
+    if suite != bhdam_r.SUITE_CLASSIC:
+        print(f"  cipher suite {suite}")
 
     chans = available_channels()
     print(f"  {len(chans)} real endpoints configured")
@@ -286,10 +293,10 @@ def main():
         tag = "  <-- LOST in transit" if i in args.lose else ""
         print(f"    shard {i:>2} -> {c.name}{tag}")
 
-    sk, kem = Ed25519PrivateKey.generate(), X25519PrivateKey.generate()
+    sk, kem = bhdam_r.generate_signing_key(suite), bhdam_r.generate_kem_key(suite)
     sender = Sender("Hospital-Source", sk)
     recipient = Recipient("Biotech-Lab", kem,
-                          signing_key=Ed25519PrivateKey.generate())
+                          signing_key=bhdam_r.generate_signing_key(suite))
     files = {"payload.bin": datasets.sized_blob(args.size_mb)[f"payload_{args.size_mb}MB.bin"]}
     original = files["payload.bin"]
     h_orig = sha256(original)
@@ -316,7 +323,7 @@ def main():
         t0 = time.perf_counter()
         data = c.get(key)
         down_ms[i] = round((time.perf_counter() - t0) * 1000, 1)
-        assert hashlib.sha256(data).hexdigest() == desc[i].sha256, \
+        assert bhdam_r.digest_hex(data, bhdam_r.hash_name(suite)) == desc[i].sha256, \
             f"shard {i} integrity check failed after transport"
         arriving.append((i, data))
         print(f"    down shard {i:>2} <- {c.name:<20} {down_ms[i]:>9.1f} ms")
@@ -333,7 +340,7 @@ def main():
 
     transports = sorted({c.name.split(' #')[0].split(' (')[0] for c in assignment})
     result = {
-        "profile": f"{args.k}-of-{args.n}", "aont": args.aont,
+        "profile": f"{args.k}-of-{args.n}", "aont": args.aont, "suite": suite,
         "payload_bytes": len(original),
         "sha256_original": h_orig, "sha256_recovered": h_rec,
         "byte_identical": ok, "trust_state": ev.trust_state,
