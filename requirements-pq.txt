@@ -1,0 +1,9 @@
+# Environment for the post-quantum cipher suites (BHDAM-R/hybrid-v1, pq-v1):
+# SHA-384, ML-KEM-1024, ML-DSA-87, ECDH/ECDSA P-384, HPKE.
+# Identical to requirements.txt except for cryptography: ML-KEM, ML-DSA and
+# HPKE need cryptography>=48. requirements.txt stays pinned to the versions
+# that produced the results reported in the paper (classic-v1 only).
+cryptography==51.0.1
+zfec==1.6.0.0
+numpy==2.4.4
+matplotlib==3.10.8

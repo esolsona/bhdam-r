@@ -1,0 +1,36 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  classic:
+    name: classic-v1 (pinned environment of the paper)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - run: python experiments.py --out out test
+      - run: python test_suites.py
+
+  post-quantum:
+    name: hybrid-v1 and pq-v1
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements-pq.txt
+      # --require-pq: a skipped post-quantum suite fails the job
+      - run: python test_suites.py --require-pq
+      - run: python experiments.py --out out --suite classic test
+      - run: python experiments.py --out out --suite hybrid test
+      - run: python experiments.py --out out --suite pq test

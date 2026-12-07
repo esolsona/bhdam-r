@@ -1,0 +1,44 @@
+{
+  "timestamp_utc": "2026-12-07T19:10:09Z",
+  "bhdam_r": "2.0.0-rc1",
+  "python": "3.12.3",
+  "platform": "Linux-6.18.44-fc-v1300-x86_64-with-glibc2.39",
+  "processor": "x86_64",
+  "cpu_count": 2,
+  "libraries": {
+    "cryptography": "51.0.1",
+    "zfec": "1.6.0.0",
+    "numpy": "2.4.4",
+    "matplotlib": "3.10.8"
+  },
+  "profile": "4-of-6, AONT-RS on",
+  "payload_mb": [
+    1,
+    10,
+    100
+  ],
+  "reps": 20,
+  "warmup": 3,
+  "common_primitives": {
+    "aead": "AES-256-GCM (SP 800-38D)",
+    "erasure": "Reed-Solomon via zfec",
+    "aont": "AONT-RS (Rivest 1997; Resch & Plank FAST 2011)"
+  },
+  "suites": {
+    "BHDAM-R/classic-v1": {
+      "hash": "SHA-256 (FIPS 180-4)",
+      "signature": "Ed25519 (RFC 8032)",
+      "kem": "X25519 + HKDF-SHA256 (RFC 7748/5869)"
+    },
+    "BHDAM-R/hybrid-v1": {
+      "hash": "SHA-384 (FIPS 180-4)",
+      "signature": "ECDSA P-384/SHA-384 (FIPS 186-5) + ML-DSA-87 (FIPS 204), both required",
+      "kem": "HPKE (RFC 9180; KEM per draft-ietf-hpke-pq): ECDH P-384 + ML-KEM-1024 (FIPS 203), HKDF-SHA384"
+    },
+    "BHDAM-R/pq-v1": {
+      "hash": "SHA-384 (FIPS 180-4)",
+      "signature": "ML-DSA-87 (FIPS 204)",
+      "kem": "HPKE (RFC 9180; KEM per draft-ietf-hpke-pq): ML-KEM-1024 (FIPS 203), HKDF-SHA384"
+    }
+  }
+}

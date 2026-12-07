@@ -9,9 +9,12 @@ RUN apt-get update \
 
 WORKDIR /app
 
-# Install dependencies first (better layer caching)
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+# Install dependencies first (better layer caching). The default reproduces the
+# paper (classic-v1). For the post-quantum suites build with
+#   docker build --build-arg REQUIREMENTS=requirements-pq.txt -t bhdam-r-pq .
+ARG REQUIREMENTS=requirements.txt
+COPY requirements.txt requirements-pq.txt ./
+RUN pip install --no-cache-dir -r ${REQUIREMENTS}
 
 # Copy the whole build context (respecting .dockerignore) so the build does not
 # depend on the exact set/order of source filenames.
