@@ -1,0 +1,29 @@
+name: Import BHDAM-R explainer video
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/import-explainer-video.yml'
+permissions:
+  contents: write
+jobs:
+  import-video:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch and verify the explainer
+        run: |
+          set -euo pipefail
+          mkdir -p docs
+          curl --fail --location --retry 2 --max-time 120 --output docs/BHDAM-R_PostQuantum_Helena.mp4 'https://d2ol7oe51mr4n9.cloudfront.net/user_3NBdfwg6FVZktIZhQTuqYlsSN1u/40b28508-3dd7-430b-a9c1-378fc44e628a.mp4'
+          echo '6e41c466ce260fda2f1ecd6b2f82fcaf24e6eb5b153124bf6803803deba06bb8  docs/BHDAM-R_PostQuantum_Helena.mp4' | sha256sum --check
+      - name: Commit verified video
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- docs/BHDAM-R_PostQuantum_Helena.mp4
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -m 'Add post-quantum explainer video with English narration'
+          git push origin HEAD:main
