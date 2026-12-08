@@ -27,6 +27,10 @@ to 1.7.0 and the evidence published with the paper still verifies. See
 > This is a research prototype accompanying an academic paper. It is not
 > production software; see *Scope and limitations* below.
 
+## Video explainer
+
+[Watch or download the BHDAM-R 2.0 post-quantum explainer](docs/BHDAM-R_PostQuantum_Helena.mp4) — 71-second English narrated overview of the hybrid post-quantum profile, multi-channel dispersal, reconstruction and cryptographic delivery evidence.
+
 ## Repository layout
 
 | Path | Contents |
